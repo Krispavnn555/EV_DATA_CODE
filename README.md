@@ -160,18 +160,6 @@ The implementation enforces the following conditions:
 6. Run manifests record input hashes, sample counts, seeds, software versions,
    and platform information.
 
-## Compile the manuscript
-
-A TeX Live distribution with BibTeX and `latexmk` is recommended:
-
-```bash
-latexmk -pdf -interaction=nonstopmode -halt-on-error paper.tex
-```
-
-The supplied source compiles to an eight-page IEEE double-column manuscript with
-six numbered figures containing eleven analytical panels, two compact tables,
-and a leakage-controlled evaluation algorithm.
-
 ## Citation
 
 The journal manuscript is currently under submission. Until its archival citation
