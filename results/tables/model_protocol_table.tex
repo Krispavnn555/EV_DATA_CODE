@@ -1,0 +1,34 @@
+\begin{tabular}{lllrrrrr}
+\toprule
+dataset & protocol & model & rmse\_kwh\_mean & rmse\_kwh\_std & mae\_kwh\_mean & r2\_mean & daily\_budget\_wape\_pct\_mean \\
+\midrule
+ACN-Static & chronological & ExtraTrees & 12.552 & 0.0 & 8.95 & -0.021 & 18.039 \\
+ACN-Static & chronological & Median & 13.803 & 0.0 & 9.103 & -0.234 & 44.704 \\
+ACN-Static & chronological & RandomForest & 12.441 & 0.0 & 8.879 & -0.003 & 17.614 \\
+ACN-Static & chronological & Ridge & 12.054 & 0.0 & 8.735 & 0.059 & 16.529 \\
+ACN-Static & random\_session & ExtraTrees & 9.382 & 0.07 & 6.456 & 0.15 & 19.916 \\
+ACN-Static & random\_session & Median & 10.578 & 0.093 & 7.029 & -0.08 & 31.62 \\
+ACN-Static & random\_session & RandomForest & 9.177 & 0.076 & 6.388 & 0.187 & 19.655 \\
+ACN-Static & random\_session & Ridge & 9.369 & 0.122 & 6.744 & 0.153 & 20.364 \\
+ACN-Static & unseen\_station & ExtraTrees & 10.094 & 0.912 & 6.858 & -0.005 & 27.19 \\
+ACN-Static & unseen\_station & Median & 10.457 & 0.94 & 7.0 & -0.078 & 32.014 \\
+ACN-Static & unseen\_station & RandomForest & 10.032 & 0.934 & 6.851 & 0.007 & 26.39 \\
+ACN-Static & unseen\_station & Ridge & 9.691 & 0.716 & 6.994 & 0.072 & 22.745 \\
+Workplace-Norms & chronological & ExtraTrees & 2.26 & 0.0 & 1.451 & 0.468 & 6.606 \\
+Workplace-Norms & chronological & Median & 3.166 & 0.0 & 2.021 & -0.043 & 13.769 \\
+Workplace-Norms & chronological & RandomForest & 2.376 & 0.0 & 1.483 & 0.412 & 8.034 \\
+Workplace-Norms & chronological & Ridge & 2.484 & 0.0 & 1.692 & 0.358 & 6.648 \\
+Workplace-Norms & random\_session & ExtraTrees & 1.973 & 0.111 & 1.224 & 0.519 & 12.01 \\
+Workplace-Norms & random\_session & Median & 2.881 & 0.113 & 1.799 & -0.019 & 18.456 \\
+Workplace-Norms & random\_session & RandomForest & 2.018 & 0.106 & 1.281 & 0.499 & 12.284 \\
+Workplace-Norms & random\_session & Ridge & 2.378 & 0.063 & 1.618 & 0.305 & 14.48 \\
+Workplace-Norms & unseen\_station & ExtraTrees & 2.306 & 0.171 & 1.474 & 0.345 & 12.882 \\
+Workplace-Norms & unseen\_station & Median & 2.899 & 0.231 & 1.804 & -0.032 & 17.707 \\
+Workplace-Norms & unseen\_station & RandomForest & 2.439 & 0.215 & 1.483 & 0.27 & 13.311 \\
+Workplace-Norms & unseen\_station & Ridge & 2.705 & 0.229 & 1.748 & 0.102 & 15.782 \\
+Workplace-Norms & unseen\_user & ExtraTrees & 2.939 & 0.566 & 1.901 & -0.329 & 16.645 \\
+Workplace-Norms & unseen\_user & Median & 2.694 & 0.543 & 1.804 & -0.094 & 18.483 \\
+Workplace-Norms & unseen\_user & RandomForest & 2.793 & 0.528 & 1.862 & -0.2 & 16.351 \\
+Workplace-Norms & unseen\_user & Ridge & 2.863 & 0.559 & 2.05 & -0.254 & 16.913 \\
+\bottomrule
+\end{tabular}
