@@ -58,18 +58,6 @@ For a one-repeat integrity test, append `--quick` to the graph or conventional
 script and write to a separate output directory. Quick outputs are not used in
 the paper.
 
-## Document compilation
-
-A TeX Live installation with `IEEEtran`, `latexmk`, BibTeX, and the standard
-`ieeetr` bibliography style is required:
-
-```bash
-latexmk -pdf -interaction=nonstopmode -halt-on-error paper.tex
-latexmk -pdf -interaction=nonstopmode -halt-on-error editorial_audit.tex
-latexmk -pdf -interaction=nonstopmode -halt-on-error cover_letter.tex
-latexmk -pdf -interaction=nonstopmode -halt-on-error conference_extension_statement.tex
-```
-
 Each run manifest records the input SHA-256 digest, sample counts, fixed seeds,
 operating-system information, and relevant package versions. Every numerical
 table in the manuscript can be traced to a packaged CSV rather than a manually
