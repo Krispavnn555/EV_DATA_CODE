@@ -180,9 +180,8 @@ BibTeX record below should be updated after publication:
 
 ```bibtex
 @unpublished{inala2026decisiontime,
-  author = {Inala, Krishna Pavan and Narayanan, Kaustubh Lakshmi and
-            Sah, Bikash and Srujana, Kongoti and Sravya, Gouraiahgari and
-            Akshitha, Gadikoppula},
+  author = {Inala, Krishna Pavan and Narayanan, Kaustubh Lakshmi and Srujana, Kongoti and Sravya, Gouraiahgari and
+            Akshitha, Gadikoppula and Sah, Bikash},
   title  = {Decision-Time EV Session-Energy Prediction for Workplace Charging:
             Temporal Shift, Entity Generalization, and Graph Learning},
   note   = {Manuscript under submission, 2026}
