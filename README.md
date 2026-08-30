@@ -57,8 +57,6 @@ control layer.
 ├── results/                        # Conventional-model and uncertainty outputs
 ├── results_graph/                  # Graph predictions, controls, and statistics
 ├── results_rolling/                # Rolling-origin results
-├── paper.tex / paper.pdf           # Eight-page IEEE journal manuscript
-├── references.bib                  # Manuscript bibliography
 ├── literature_review_matrix.csv    # Structured literature benchmark
 ├── REPRODUCE.md                    # Complete reproduction commands
 ├── requirements.txt                # Audited Python environment
