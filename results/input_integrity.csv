@@ -1,0 +1,3 @@
+dataset,n_sessions,duplicate_identifiers,duplicate_station_start_end,fixed_future_n,open_labels_at_fixed_origin
+Workplace-Norms,3395,0,0,679,12
+ACN-Static,49554,0,0,9911,32
