@@ -15,10 +15,6 @@ import platform
 import sys
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
@@ -36,6 +32,7 @@ from run_graph_analysis import (
     split_diagnostics,
     validation_split,
 )
+from temporal import completed_before
 
 
 def main() -> None:
@@ -45,8 +42,6 @@ def main() -> None:
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    figures = args.output_dir / "figures"
-    figures.mkdir(exist_ok=True)
 
     frame = load_workplace(args.workplace_data)
     entities = make_entity_index(frame)
@@ -54,22 +49,23 @@ def main() -> None:
     repeats = 1 if args.quick else 3
     max_epochs = 140 if args.quick else 600
     n = len(frame)
-    test_size = int(np.floor(0.10 * n))
     rows: list[dict] = []
     diagnostics: list[dict] = []
 
-    for fold, train_fraction in enumerate(np.arange(0.40, 1.00, 0.10), start=1):
-        train_end = int(np.floor(train_fraction * n))
-        test_end = min(n, train_end + test_size)
-        train = np.arange(0, train_end)
+    for fold, percent in enumerate(range(40, 100, 10), start=1):
+        train_fraction = percent / 100
+        train_end = n * percent // 100
+        test_end = n * (percent + 10) // 100
         test = np.arange(train_end, test_end)
         if len(test) == 0:
             continue
+        train = completed_before(frame, np.arange(train_end), test)
         diagnostic = split_diagnostics(frame, train, test)
         diagnostic.update(
             {
                 "fold": fold,
                 "train_fraction": train_fraction,
+                "n_unfinished_excluded": train_end - len(train),
                 "train_end_timestamp": str(frame.loc[train[-1], "timestamp"]),
                 "test_start_timestamp": str(frame.loc[test[0], "timestamp"]),
                 "test_end_timestamp": str(frame.loc[test[-1], "timestamp"]),
@@ -183,35 +179,6 @@ def main() -> None:
     pd.DataFrame(diagnostics).to_csv(
         args.output_dir / "rolling_origin_diagnostics.csv", index=False
     )
-
-    plt.rcParams.update({"font.family": "serif", "font.size": 8})
-    fig, ax = plt.subplots(figsize=(7.2, 2.8))
-    colors = {
-        "ContextExtraTrees": "#777777",
-        "PersonalizedExtraTrees": "#377eb8",
-        "CountSAGE": "#a65628",
-        "EnergySAGE": "#e41a1c",
-    }
-    for model, color in colors.items():
-        part = summary[summary["model"].eq(model)].sort_values("fold")
-        ax.errorbar(
-            part["fold"],
-            part["rmse_kwh_mean"],
-            yerr=part["rmse_kwh_std"],
-            marker="o",
-            linewidth=1.1,
-            capsize=2,
-            label=model,
-            color=color,
-        )
-    ax.set_xticks(range(1, len(diagnostics) + 1))
-    ax.set_xlabel("Expanding-window future block")
-    ax.set_ylabel("RMSE (kWh)")
-    ax.grid(alpha=0.25)
-    ax.legend(ncol=2, frameon=False, fontsize=6.5)
-    fig.tight_layout()
-    fig.savefig(figures / "rolling_origin_rmse.pdf")
-    plt.close(fig)
 
     manifest = {
         "seed": SEED,

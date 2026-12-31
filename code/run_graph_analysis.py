@@ -5,12 +5,10 @@ The session table is represented as a bipartite graph whose nodes are users and
 charging stations and whose labelled edges are charging sessions.  The graph is
 built from outer-training sessions only.  This prevents test-session links or
 targets from entering message passing.  The script compares a GraphSAGE edge
-regressor with (i) an edge MLP using identical non-graph inputs, (ii) a
-degree-preserving shuffled-graph control, and (iii) tabular Extra-Trees models.
-
-No result from this script is required to claim that a GNN is superior.  The
-experiment is explicitly designed to establish whether graph topology carries
-incremental information after decision-time and entity-shift controls.
+regressor with an edge MLP using identical non-graph inputs, shuffled links
+that preserve the session counts per user and station, and tabular Extra Trees.
+The experiment tests whether graph topology adds predictive information under
+decision-time and entity-shift controls.
 """
 
 from __future__ import annotations
@@ -29,15 +27,11 @@ from pathlib import Path
 
 import joblib
 import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import scipy
 import sklearn
 import torch
-from scipy.stats import wilcoxon
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import ExtraTreesRegressor
 from sklearn.impute import SimpleImputer
@@ -46,6 +40,7 @@ from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from torch import nn
+from temporal import completed_before
 
 
 SEED = 20260820
@@ -100,6 +95,13 @@ def load_workplace(path: Path) -> pd.DataFrame:
     frame["month_sin"], frame["month_cos"] = cyc(frame["timestamp"].dt.month - 1, 12.0)
     for column in ["userId", "stationId", "locationId", "facilityType", "platform"]:
         frame[column] = frame[column].astype("string")
+    # Node descriptors are supplied by the site roster at query time.
+    for entity, columns in [
+        ("userId", ["managerVehicle", "reportedZip"]),
+        ("stationId", ["locationId", "facilityType"]),
+    ]:
+        if frame.groupby(entity)[columns].nunique(dropna=False).gt(1).any().any():
+            raise ValueError(f"Nonstatic descriptors for {entity}; use a time-indexed roster")
     frame = frame.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
     frame["kwhTotal"] = pd.to_numeric(frame["kwhTotal"], errors="raise")
     if not np.isfinite(frame["kwhTotal"].to_numpy(dtype=float)).all():
@@ -115,7 +117,8 @@ def outer_split(frame: pd.DataFrame, protocol: str, seed: int) -> tuple[np.ndarr
         train, test = train_test_split(indices, test_size=0.2, random_state=seed, shuffle=True)
     elif protocol == "chronological":
         cut = int(math.floor(0.8 * len(indices)))
-        train, test = indices[:cut], indices[cut:]
+        test = indices[cut:]
+        train = completed_before(frame, indices[:cut], test)
     elif protocol == "unseen_user":
         split = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed)
         train, test = next(split.split(indices, groups=frame["userId"]))
@@ -133,7 +136,8 @@ def validation_split(
     if protocol == "chronological":
         ordered = frame.loc[outer_train].sort_values("timestamp", kind="mergesort").index.to_numpy()
         cut = int(math.floor(0.82 * len(ordered)))
-        return ordered[:cut], ordered[cut:]
+        validation = ordered[cut:]
+        return completed_before(frame, ordered[:cut], validation), validation
     if protocol in {"unseen_user", "unseen_station"}:
         column = "userId" if protocol == "unseen_user" else "stationId"
         split = GroupShuffleSplit(n_splits=1, test_size=0.18, random_state=seed + 731)
@@ -196,8 +200,8 @@ class GraphFeatureBuilder:
         self.locations = sorted(train["locationId"].dropna().astype(str).unique())
         return self
 
-    def edge_features(self, indices: np.ndarray | None = None) -> np.ndarray:
-        part = self.frame if indices is None else self.frame.loc[indices]
+    def edge_features(self, observations: pd.DataFrame | None = None) -> np.ndarray:
+        part = self.frame if observations is None else observations
         numeric = part[self.edge_numeric].astype(float)
         missing = numeric[["distance_km"]].isna().astype(float).to_numpy()
         numeric = ((numeric.fillna(self.numeric_median) - self.numeric_mean) / self.numeric_std).to_numpy()
@@ -428,6 +432,7 @@ def refit_predict_neural(
     shuffled: bool,
     energy_weighted: bool,
     epochs: int,
+    test_frame: pd.DataFrame | None = None,
 ) -> tuple[np.ndarray, int, float]:
     seed_everything(seed)
     builder = GraphFeatureBuilder(frame, entities).fit(train)
@@ -474,11 +479,12 @@ def refit_predict_neural(
         optimizer.step()
     fit_seconds = time.perf_counter() - started
     model.eval()
+    edge_test = edge[test_t] if test_frame is None else torch.tensor(builder.edge_features(test_frame.loc[test]))
     with torch.no_grad():
         prediction_z = model(
             node,
             adjacency,
-            edge[test_t],
+            edge_test,
             users[test_t],
             stations[test_t],
         )
@@ -516,13 +522,22 @@ def make_preprocessor(numeric: list[str], categorical: list[str]) -> ColumnTrans
 
 
 def history_statistics(
-    frame: pd.DataFrame, train: np.ndarray, test: np.ndarray, alpha: float = 5.0
+    frame: pd.DataFrame, train: np.ndarray, test: np.ndarray,
+    chronological: bool, alpha: float = 5.0,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Create leave-one-out train and train-only test target histories."""
+    """Build causal history for temporal training rows and LOO history otherwise."""
     target = "kwhTotal"
     global_mean = float(frame.loc[train, target].mean())
     train_output = pd.DataFrame(index=train)
     test_output = pd.DataFrame(index=test)
+    if chronological:
+        events = frame.loc[train].sort_values("end_timestamp", kind="mergesort")
+        queries = frame.loc[train].sort_values("timestamp", kind="mergesort")
+        n_prior = np.searchsorted(events["end_timestamp"], queries["timestamp"], side="left")
+        totals = np.r_[0.0, events[target].to_numpy().cumsum()][n_prior]
+        prior = np.divide(totals, n_prior, out=np.zeros(len(queries)), where=n_prior > 0)
+    else:
+        prior = (float(frame.loc[train, target].sum()) - frame.loc[train, target]) / (len(train) - 1)
     for label, columns in {
         "user": ["userId"],
         "station": ["stationId"],
@@ -530,12 +545,27 @@ def history_statistics(
     }.items():
         part = frame.loc[train, columns + [target]].copy()
         stats = part.groupby(columns, dropna=False)[target].agg(["sum", "count"])
-        train_lookup = part.join(stats, on=columns)
-        train_output[f"history_{label}_count"] = (train_lookup["count"] - 1).to_numpy()
-        train_output[f"history_{label}_mean"] = (
-            (train_lookup["sum"] - train_lookup[target] + alpha * global_mean)
-            / (train_lookup["count"] - 1 + alpha)
-        ).to_numpy()
+        if chronological:
+            group = events.groupby(columns, dropna=False)
+            running = events[[*columns, "end_timestamp"]].assign(
+                count=group.cumcount() + 1, total=group[target].cumsum()
+            )
+            history = pd.merge_asof(
+                queries[[*columns, "timestamp"]], running,
+                by=columns, left_on="timestamp", right_on="end_timestamp",
+                allow_exact_matches=False,
+            )[["count", "total"]].fillna(0.0)
+            counts = pd.Series(history["count"].to_numpy(), index=queries.index)
+            means = pd.Series(
+                (history["total"].to_numpy() + alpha * prior) / (history["count"].to_numpy() + alpha),
+                index=queries.index,
+            )
+        else:
+            train_lookup = part.join(stats, on=columns)
+            counts = train_lookup["count"] - 1
+            means = (train_lookup["sum"] - train_lookup[target] + alpha * prior) / (counts + alpha)
+        train_output[f"history_{label}_count"] = counts
+        train_output[f"history_{label}_mean"] = means
         test_lookup = frame.loc[test, columns].join(stats, on=columns)
         count = test_lookup["count"].fillna(0.0)
         total = test_lookup["sum"].fillna(0.0)
@@ -556,6 +586,8 @@ def predict_extra_trees(
     seed: int,
     personalized: bool,
     history: bool,
+    chronological: bool = False,
+    test_frame: pd.DataFrame | None = None,
 ) -> tuple[np.ndarray, int, float]:
     work = frame.copy()
     base_numeric = [
@@ -573,7 +605,7 @@ def predict_extra_trees(
     if personalized:
         categorical.append("userId")
     if history:
-        train_history, test_history = history_statistics(frame, train, test)
+        train_history, test_history = history_statistics(frame, train, test, chronological)
         for column in train_history:
             work.loc[train, column] = train_history[column]
             work.loc[test, column] = test_history[column]
@@ -588,7 +620,7 @@ def predict_extra_trees(
                     min_samples_leaf=2,
                     max_features=1.0,
                     random_state=seed,
-                    n_jobs=-1,
+                    n_jobs=2,
                 ),
             ),
         ]
@@ -597,7 +629,8 @@ def predict_extra_trees(
     started = time.perf_counter()
     model.fit(work.loc[train, columns], work.loc[train, "kwhTotal"])
     fit_seconds = time.perf_counter() - started
-    prediction = np.clip(model.predict(work.loc[test, columns]), 0.0, None)
+    evaluation = work.loc[test] if test_frame is None else test_frame.loc[test]
+    prediction = np.clip(model.predict(evaluation[columns]), 0.0, None)
     parameters = sum(tree.tree_.node_count for tree in model.named_steps["regressor"].estimators_)
     return prediction, parameters, fit_seconds
 
@@ -664,193 +697,7 @@ def summarize(results: pd.DataFrame) -> pd.DataFrame:
     ).reset_index()
 
 
-def paired_tests(predictions: pd.DataFrame) -> pd.DataFrame:
-    rows = []
-    for protocol in predictions["protocol"].unique():
-        for seed in predictions.loc[predictions["protocol"].eq(protocol), "seed"].unique():
-            part = predictions[
-                predictions["protocol"].eq(protocol) & predictions["seed"].eq(seed)
-            ]
-            pivot = part.pivot(index="row_index", columns="model", values=["actual_kwh", "predicted_kwh"])
-            if not {"EnergySAGE", "EdgeMLP", "CountSAGE", "ShuffledEnergySAGE"}.issubset(
-                pivot["predicted_kwh"].columns
-            ):
-                continue
-            truth = pivot["actual_kwh"].iloc[:, 0].to_numpy()
-            graph_error = np.abs(truth - pivot["predicted_kwh"]["EnergySAGE"].to_numpy())
-            for comparator in ["EdgeMLP", "CountSAGE", "ShuffledEnergySAGE"]:
-                other_error = np.abs(truth - pivot["predicted_kwh"][comparator].to_numpy())
-                difference = graph_error - other_error
-                statistic, p_value = wilcoxon(graph_error, other_error, zero_method="wilcox")
-                rows.append(
-                    {
-                        "protocol": protocol,
-                        "seed": seed,
-                        "model_a": "EnergySAGE",
-                        "model_b": comparator,
-                        "mean_absolute_error_difference_kwh": float(difference.mean()),
-                        "median_absolute_error_difference_kwh": float(np.median(difference)),
-                        "wilcoxon_statistic": float(statistic),
-                        "wilcoxon_p": float(p_value),
-                        "n": len(difference),
-                    }
-                )
-    return pd.DataFrame(rows)
-
-
-def cluster_paired_tests(
-    predictions: pd.DataFrame, frame: pd.DataFrame, bootstrap_repeats: int = 10_000
-) -> pd.DataFrame:
-    """Compare seed-averaged predictions while respecting repeated users.
-
-    Outer test rows are identical across random seeds within a protocol.  Treating
-    all seed-by-session residuals as independent would therefore be pseudo-
-    replication.  We first average predictions over seeds, then estimate a 95%
-    interval for the session-weighted MAE difference by resampling users as
-    clusters.  The Wilcoxon test is applied to one mean difference per user and
-    Holm adjusted within each protocol.
-    """
-
-    comparisons = [
-        ("CountSAGE", "EdgeMLP"),
-        ("CountSAGE", "PersonalizedExtraTrees"),
-        ("EnergySAGE", "CountSAGE"),
-        ("EnergySAGE", "ShuffledEnergySAGE"),
-    ]
-    rows: list[dict] = []
-    for protocol_number, protocol in enumerate(predictions["protocol"].unique()):
-        part = predictions[predictions["protocol"].eq(protocol)]
-        # Seed averaging is valid only when every repeat evaluates the same
-        # outer-test sessions.  This holds for the fixed chronological holdout;
-        # random and entity-group protocols intentionally draw different tests.
-        seed_row_sets = [
-            frozenset(group["row_index"].unique())
-            for _, group in part.groupby("seed", sort=True)
-        ]
-        if not seed_row_sets or any(rows_ != seed_row_sets[0] for rows_ in seed_row_sets[1:]):
-            continue
-        averaged = (
-            part.groupby(["row_index", "model"], as_index=False)
-            .agg(actual_kwh=("actual_kwh", "first"), predicted_kwh=("predicted_kwh", "mean"))
-        )
-        actual = averaged.pivot(index="row_index", columns="model", values="actual_kwh")
-        predicted = averaged.pivot(index="row_index", columns="model", values="predicted_kwh")
-        common_rows = predicted.index.intersection(actual.index)
-        truth = actual.loc[common_rows].iloc[:, 0]
-        users = frame.loc[common_rows, "userId"].astype(str)
-        protocol_rows: list[dict] = []
-        for comparison_number, (model_a, model_b) in enumerate(comparisons):
-            if model_a not in predicted or model_b not in predicted:
-                continue
-            difference = (
-                (truth - predicted.loc[common_rows, model_a]).abs()
-                - (truth - predicted.loc[common_rows, model_b]).abs()
-            )
-            clustered = pd.DataFrame(
-                {"difference": difference.to_numpy(), "user": users.to_numpy()}
-            )
-            cluster_arrays = [
-                group["difference"].to_numpy()
-                for _, group in clustered.groupby("user", sort=True)
-            ]
-            user_means = np.asarray([values.mean() for values in cluster_arrays])
-            rng = np.random.default_rng(
-                SEED + 100 * protocol_number + comparison_number
-            )
-            bootstrap = np.empty(bootstrap_repeats, dtype=float)
-            for repeat in range(bootstrap_repeats):
-                sampled = rng.integers(0, len(cluster_arrays), size=len(cluster_arrays))
-                bootstrap[repeat] = np.concatenate(
-                    [cluster_arrays[index] for index in sampled]
-                ).mean()
-            if np.allclose(user_means, 0.0):
-                statistic, p_value = 0.0, 1.0
-            else:
-                statistic, p_value = wilcoxon(user_means, zero_method="wilcox")
-            protocol_rows.append(
-                {
-                    "protocol": protocol,
-                    "model_a": model_a,
-                    "model_b": model_b,
-                    "mean_absolute_error_difference_kwh": float(difference.mean()),
-                    "cluster_bootstrap_ci95_lower_kwh": float(
-                        np.quantile(bootstrap, 0.025)
-                    ),
-                    "cluster_bootstrap_ci95_upper_kwh": float(
-                        np.quantile(bootstrap, 0.975)
-                    ),
-                    "user_level_wilcoxon_statistic": float(statistic),
-                    "user_level_wilcoxon_p": float(p_value),
-                    "n_sessions": int(len(difference)),
-                    "n_user_clusters": int(len(cluster_arrays)),
-                    "seeds_averaged": int(part["seed"].nunique()),
-                }
-            )
-
-        # Holm step-down adjustment for the four planned contrasts per protocol.
-        order = np.argsort([row["user_level_wilcoxon_p"] for row in protocol_rows])
-        previous = 0.0
-        adjusted = np.empty(len(protocol_rows), dtype=float)
-        for rank, index in enumerate(order):
-            raw = protocol_rows[index]["user_level_wilcoxon_p"]
-            value = min(1.0, (len(protocol_rows) - rank) * raw)
-            previous = max(previous, value)
-            adjusted[index] = previous
-        for index, row in enumerate(protocol_rows):
-            row["holm_adjusted_p"] = float(adjusted[index])
-        rows.extend(protocol_rows)
-    return pd.DataFrame(rows)
-
-
-def plot_protocols(summary: pd.DataFrame, path: Path) -> None:
-    plt.rcParams.update({"font.family": "serif", "font.size": 8})
-    protocols = ["random_session", "chronological", "unseen_user", "unseen_station"]
-    models = [
-        "ContextExtraTrees",
-        "PersonalizedExtraTrees",
-        "HistoryExtraTrees",
-        "EdgeMLP",
-        "CountSAGE",
-        "EnergySAGE",
-        "ShuffledEnergySAGE",
-    ]
-    colors = [
-        "#777777",
-        "#377eb8",
-        "#4daf4a",
-        "#984ea3",
-        "#a65628",
-        "#e41a1c",
-        "#ff7f00",
-    ]
-    fig, ax = plt.subplots(figsize=(7.2, 3.0))
-    x = np.arange(len(protocols))
-    width = 0.125
-    for j, (model, color) in enumerate(zip(models, colors)):
-        values, errors = [], []
-        for protocol in protocols:
-            row = summary[summary["protocol"].eq(protocol) & summary["model"].eq(model)].iloc[0]
-            values.append(row["rmse_kwh_mean"])
-            errors.append(row["rmse_kwh_std"])
-        ax.bar(
-            x + (j - (len(models) - 1) / 2) * width,
-            values,
-            width,
-            yerr=errors,
-            capsize=1.5,
-            label=model.replace("ExtraTrees", " ET"),
-            color=color,
-        )
-    ax.set_xticks(x, [value.replace("_", "\n") for value in protocols])
-    ax.set_ylabel("RMSE (kWh)")
-    ax.grid(axis="y", alpha=0.25)
-    ax.legend(ncol=3, frameon=False, fontsize=6.4)
-    fig.tight_layout()
-    fig.savefig(path)
-    plt.close(fig)
-
-
-def plot_cold_start(predictions: pd.DataFrame, path: Path) -> pd.DataFrame:
+def cold_start_summary(predictions: pd.DataFrame) -> pd.DataFrame:
     part = predictions[predictions["protocol"].eq("chronological")].copy()
     bins = [-1, 0, 4, 19, np.inf]
     labels = ["0", "1--4", "5--19", "$\\geq$20"]
@@ -873,24 +720,7 @@ def plot_cold_start(predictions: pd.DataFrame, path: Path) -> pd.DataFrame:
                 ),
             }
         )
-    summary = pd.DataFrame(rows)
-    fig, ax = plt.subplots(figsize=(7.2, 2.7))
-    x = np.arange(len(labels))
-    width = 0.19
-    colors = ["#777777", "#4daf4a", "#984ea3", "#e41a1c"]
-    for j, (model, color) in enumerate(zip(selected, colors)):
-        model_rows = summary[summary["model"].eq(model)].set_index("user_history_bin")
-        values = [model_rows.loc[label, "rmse_kwh"] if label in model_rows.index else np.nan for label in labels]
-        ax.bar(x + (j - 1.5) * width, values, width, label=model, color=color)
-    ax.set_xticks(x, labels)
-    ax.set_xlabel("Completed training sessions for the test user")
-    ax.set_ylabel("Chronological RMSE (kWh)")
-    ax.grid(axis="y", alpha=0.25)
-    ax.legend(ncol=2, frameon=False, fontsize=6.5)
-    fig.tight_layout()
-    fig.savefig(path)
-    plt.close(fig)
-    return summary
+    return pd.DataFrame(rows)
 
 
 def relationship_familiarity_summary(predictions: pd.DataFrame) -> pd.DataFrame:
@@ -1009,8 +839,6 @@ def main() -> None:
     parser.add_argument("--quick", action="store_true")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    figures = args.output_dir / "figures"
-    figures.mkdir(exist_ok=True)
 
     frame = load_workplace(args.workplace_data)
     entities = make_entity_index(frame)
@@ -1040,7 +868,8 @@ def main() -> None:
             ]
             for model_name, personalized, use_history in model_specs:
                 prediction, parameters, fit_seconds = predict_extra_trees(
-                    frame, train, test, seed, personalized, use_history
+                    frame, train, test, seed, personalized, use_history,
+                    chronological=(protocol == "chronological"),
                 )
                 row = metrics(truth, prediction)
                 row.update(
@@ -1144,21 +973,14 @@ def main() -> None:
     predictions = pd.concat(prediction_rows, ignore_index=True)
     summary = summarize(results)
     diagnostics = pd.DataFrame(diagnostic_rows)
-    significance = paired_tests(predictions)
-    cluster_significance = cluster_paired_tests(predictions, frame)
-    cold_start = plot_cold_start(predictions, figures / "cold_start_rmse.pdf")
+    cold_start = cold_start_summary(predictions)
     relationship_familiarity = relationship_familiarity_summary(predictions)
     target_strata = target_strata_summary(predictions, frame)
-    plot_protocols(summary, figures / "graph_protocol_rmse.pdf")
 
     results.to_csv(args.output_dir / "graph_protocol_results.csv", index=False)
     summary.to_csv(args.output_dir / "graph_protocol_summary.csv", index=False)
     predictions.to_csv(args.output_dir / "graph_predictions.csv", index=False)
     diagnostics.to_csv(args.output_dir / "graph_split_diagnostics.csv", index=False)
-    significance.to_csv(args.output_dir / "graph_paired_significance.csv", index=False)
-    cluster_significance.to_csv(
-        args.output_dir / "graph_cluster_paired_significance.csv", index=False
-    )
     cold_start.to_csv(args.output_dir / "cold_start_summary.csv", index=False)
     relationship_familiarity.to_csv(
         args.output_dir / "relationship_familiarity_summary.csv", index=False
