@@ -1,189 +1,51 @@
-# Decision-Time EV Session-Energy Prediction
+# 2026-ESC-0900, resubmission (31 December 2026)
 
-Reproducibility package for the manuscript:
+The clean manuscript is main.tex, the marked copy is paper_marked.tex, the response is response.tex, and the supplementary tables and figure are supplement.tex. The figures are vector PDFs. The tables and in-text values in audit_results.tex are generated from the saved result CSV files.
 
-> **Decision-Time EV Session-Energy Prediction for Workplace Charging:  
-> Temporal Shift, Entity Generalization, and Graph Learning**
+Upload the PDF built from supplement.tex as a separate supplementary file with the manuscript and response. It contains Supplementary Tables S1–S7 and Supplementary Fig. S1.
 
-This repository studies how accurately the energy delivered during an electric-
-vehicle (EV) charging session can be predicted from information that is genuinely
-available at the operational decision time. It evaluates conventional machine-
-learning models and a bipartite user--station GraphSAGE model under random,
-chronological, unseen-user, unseen-station, and rolling-origin tests.
+## Build the PDFs
 
-The principal contribution is not a claim that a graph neural network always
-outperforms tabular learning. Instead, the repository provides a leakage-controlled
-framework for testing:
+Both `main.tex` and `paper_marked.tex` are complete LaTeX documents with an explicit document class. To produce the marked PDF, select `paper_marked.tex` as the main document. The marked source is a snapshot of the same manuscript with the reviewer colours enabled. Apply future scientific edits consistently to the two sources.
 
-- when a session-energy prediction is operationally valid;
-- how random splitting can overstate performance;
-- whether a model generalizes to later periods and unseen entities;
-- whether graph topology contributes information beyond user identity and strong
-  tabular baselines;
-- how prediction intervals behave under temporal and entity shift; and
-- how errors change for cold-start, unfamiliar, and high-energy sessions.
+Start a fresh LaTeX or Overleaf project using this ZIP. Select `main.tex` as the main document and use pdfLaTeX. All manuscript figures, table values and references are included. The verified page lengths are nine pages for `main.tex`, nine for `paper_marked.tex`, two for `supplement.tex` and six for `response.tex`.
 
-## Main findings
+Use TeX Live with pdfLaTeX, BibTeX and latexmk. Run the commands from this directory. Build the clean manuscript before the response to update its section, table, figure and page references. A separate response build can use the references from the verified clean manuscript in response_page_refs.tex.
 
-- On the workplace dataset, Extra Trees obtains **1.973 kWh RMSE** under random
-  splitting, **2.260 kWh** chronologically, and **2.939 kWh** for unseen users.
-- CountSAGE obtains **2.238 kWh chronological RMSE**, but is statistically
-  indistinguishable from personalized Extra Trees at **2.239 kWh**.
-- Energy-weighted edges and a degree-preserving shuffled-graph control do not
-  support a claim of universal topology superiority.
-- On screened ACN-Data sessions, adding the first five minutes of meter telemetry
-  reduces chronological Extra-Trees RMSE from **12.552 to 11.081 kWh**.
-- Nominal 90% split-conformal intervals under-cover in the chronological tests,
-  showing that uncertainty calibration must also be monitored under drift.
+    latexmk -pdf -interaction=nonstopmode -halt-on-error main.tex
+    latexmk -pdf -interaction=nonstopmode -halt-on-error paper_marked.tex
+    latexmk -pdf -interaction=nonstopmode -halt-on-error supplement.tex
+    latexmk -pdf -interaction=nonstopmode -halt-on-error response.tex
 
-These results should not be interpreted as validation of charging control, feeder
-operation, voltage regulation, or energy allocation. The models produce uncertain
-session-energy inputs that may be used by a separately validated scheduling or
-control layer.
+## Obtain the input data
 
-## Repository structure
+1. Retrieve station_data_dataverse.csv from the Workplace-Norms release (DOI 10.7910/DVN/QF1PMO, file 3998649). The input copy used here is also in the authors' [source repository](https://github.com/Kaustubh-77/EV_Energy-Consumption-Using-Predictive-Modelling). Its SHA-256 is 8b5f3655a24c586bb68ed79900201e7cbc50ffb68499fbbcce7cf382e3c376c1.
+2. Obtain the [ACN static checkout](https://github.com/tongxin-li/ACN-Data-Static) at commit abb7cf15cc7108913e965d4375cc7270d532b65f under the provider's terms. The raw ACN meter files are retrieved from that source. The derived summary checksum below verifies the release and extraction.
 
-```text
-.
-├── code/
-│   ├── extract_acn_static.py       # ACN extraction and physical screening
-│   ├── run_analysis.py             # Two-dataset and conformal analyses
-│   ├── run_graph_analysis.py       # GraphSAGE and graph controls
-│   ├── run_rolling_backtest.py     # Six rolling-origin evaluations
-│   └── make_compact_figures.py     # Manuscript-ready vector figures
-├── data/
-│   └── README.md                   # Data sources, terms, and expected hashes
-├── figures_compact/                # Generated compact PDF figures
-├── results/                        # Conventional-model and uncertainty outputs
-├── results_graph/                  # Graph predictions, controls, and statistics
-├── results_rolling/                # Rolling-origin results
-├── literature_review_matrix.csv    # Structured literature benchmark
-├── REPRODUCE.md                    # Complete reproduction commands
-├── requirements.txt                # Audited Python environment
-└── LICENSE                         # Code license
-```
+## Reproduce the numerical results
 
-The repository also contains the cover letter, editorial audit, and conference-
-extension statement used to prepare the journal submission. These files are
-included for transparency; they are not required to run the experiments.
+Prepare a Python 3.12 environment and install requirements.txt. Commands below assume the inputs are in a local data directory. Graph results use the CPU build of PyTorch and deterministic algorithms.
 
-## Datasets
+    python code/extract_acn_static.py --repo data/ACN-Data-Static --output data/acn_sessions.csv --workers 6 --early-minutes 5
+    sha256sum data/acn_sessions.csv
+    python code/run_analysis.py --workplace-data data/station_data_dataverse.csv --output-dir results/workplace
+    python code/run_analysis.py --acn-summary data/acn_sessions.csv --point-only --output-dir results/acn_points
+    python code/rerun_acn_future.py --acn-summary data/acn_sessions.csv --point-results-dir results/acn_points --output-dir results/acn_revision
+    python code/run_graph_analysis.py --workplace-data data/station_data_dataverse.csv --output-dir results/graph
+    python code/run_rolling_backtest.py --workplace-data data/station_data_dataverse.csv --output-dir results/rolling
+    python code/paired_graph_audit.py --workplace-data data/station_data_dataverse.csv --predictions results/graph/graph_predictions.csv --output results/paired_graph.csv
+    python code/run_noise_audit.py --workplace-data data/station_data_dataverse.csv --graph-results results/graph/graph_protocol_results.csv --output results/noise_audit.csv
+    python code/audit_input_records.py --workplace-data data/station_data_dataverse.csv --acn-summary data/acn_sessions.csv --output results/input_integrity.csv
+    python code/conference_catboost_check.py --workplace-data data/station_data_dataverse.csv --output results/conference_catboost.csv
+    python code/graph_controls.py --workplace-data data/station_data_dataverse.csv --core-predictions results/graph/graph_predictions.csv --output-dir results/controls
+    python code/make_audit_artifacts.py
 
-Two public data sources are evaluated independently.
+The derived ACN summary SHA-256 is 32e3cbbc3cc6b5ca0207047c41e28f412c3455b14ef7e1862043f6cb7e07ebcc. The ACN commands re-estimate the arrival-context point forecasts for all three protocols, compare the five-minute update with arrival predictions on matched sessions, and recalibrate both interval tests.
 
-### 1. Workplace-Norms
+The original EnergySAGE contrast quoted in the response can be recomputed from the submitted fixed-future predictions.
 
-The workplace analysis uses 3,395 sessions from 85 users and 105 stations. Obtain
-the dataset from the Harvard Dataverse deposit:
+    python code/paired_graph_audit.py --original --workplace-data data/station_data_dataverse.csv --predictions results/submitted_workplace_future_graph.csv --output results/paired_graph_original_audit.csv
 
-> M. C. Lawson, C. Z. Apablaza, and O. I. Asensio, *High-Resolution Electric
-> Vehicle Charging Data from a Workplace Setting*, Harvard Dataverse.  
-> DOI: [`10.7910/DVN/QF1PMO`](https://doi.org/10.7910/DVN/QF1PMO)
+The CatBoost check crosses two information sets and two outer splits. It uses the same test rows for both information sets within a split and seed. The notebook settings keep the learner fixed. The journal experiment uses the public release and excludes the outer test from model fitting and selection.
 
-Place the input file at:
-
-```text
-data/station_data_dataverse.csv
-```
-
-### 2. ACN-Data static snapshot
-
-The external validation uses 49,554 physically screened Level-2 sessions derived
-from the public ACN static snapshot. The raw meter archive is not redistributed.
-Follow [`data/README.md`](data/README.md) to acquire and screen it under the
-provider's terms.
-
-## Installation
-
-Python 3.12 is recommended. From the repository root:
-
-```bash
-python -m venv .venv
-
-# Linux/macOS
-source .venv/bin/activate
-
-# Windows PowerShell
-# .venv\Scripts\Activate.ps1
-
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-## Reproduce the analyses
-
-After placing the datasets as described above, run:
-
-```bash
-# Conventional models, decision-time ablations, and conformal intervals
-python code/run_analysis.py \
-  --workplace-data data/station_data_dataverse.csv \
-  --acn-summary data/acn_sessions.csv \
-  --output-dir results
-
-# Bipartite GraphSAGE, matched MLP, shuffled topology, and cold-start tests
-python code/run_graph_analysis.py \
-  --workplace-data data/station_data_dataverse.csv \
-  --output-dir results_graph
-
-# Six expanding-window future tests
-python code/run_rolling_backtest.py \
-  --workplace-data data/station_data_dataverse.csv \
-  --output-dir results_rolling
-
-# Regenerate all compact manuscript figures from the archived CSV files
-python code/make_compact_figures.py
-```
-
-For a faster integrity check, append `--quick` to `run_analysis.py` or
-`run_graph_analysis.py` and use a separate output directory. Quick-run outputs
-are not the results reported in the manuscript.
-
-See [`REPRODUCE.md`](REPRODUCE.md) for the full commands, seeds, expected outputs,
-and document-compilation instructions.
-
-## Experimental safeguards
-
-The implementation enforces the following conditions:
-
-1. Preprocessing, categorical encoding, imputation, scaling, user/station history,
-   and graph construction are fitted only on the outer-training partition.
-2. Test links and test targets never enter the training graph.
-3. Realized charging duration, departure time, payment, and other post-session
-   fields are treated only as a nondeployable oracle.
-4. Neural epoch selection uses an inner validation split matched to the outer
-   protocol.
-5. User-clustered bootstrap intervals and Holm-adjusted tests avoid treating
-   repeated sessions or training seeds as independent observations.
-6. Run manifests record input hashes, sample counts, seeds, software versions,
-   and platform information.
-
-## Citation
-
-The journal manuscript is currently under submission. Until its archival citation
-is available, please cite this repository and the related conference paper. The
-BibTeX record below should be updated after publication:
-
-```bibtex
-@unpublished{inala2026decisiontime,
-  author = {Inala, Krishna Pavan and Narayanan, Kaustubh Lakshmi and Srujana, Kongoti and Sravya, Gouraiahgari and
-            Akshitha, Gadikoppula and Sah, Bikash},
-  title  = {Decision-Time EV Session-Energy Prediction for Workplace Charging:
-            Temporal Shift, Entity Generalization, and Graph Learning},
-  note   = {Manuscript under submission, 2026}
-}
-```
-
-## Data, licensing, and responsible use
-
-- Source code in this repository is distributed under the terms in [`LICENSE`](LICENSE).
-- Third-party datasets retain their original ownership, licenses, and access terms.
-- ACN raw meter archives are intentionally not redistributed.
-- Anonymized user and station identifiers must not be used for re-identification.
-- Reported results apply to the evaluated datasets and protocols; they should not
-  be generalized to charging control or grid operation without additional testing.
-
-## Contact
-
-For questions about the repository or manuscript, please contact the corresponding
-author listed in `paper.tex`.
+The marked manuscript uses navy, dark green, and burgundy for edits addressing Reviewers 1, 2, and 3, respectively. The response's page numbers refer to the clean manuscript.
