@@ -16,23 +16,18 @@ import os
 import platform
 import random
 import sys
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+from temporal import completed_before
 
 import joblib
 import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import scipy
-from scipy.stats import wilcoxon
 import sklearn
-from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import ExtraTreesRegressor, RandomForestRegressor
@@ -164,6 +159,9 @@ def load_acn(path: Path) -> DatasetSpec:
     frame["timestamp"] = pd.to_datetime(
         frame["start_timestamp"], format="mixed", utc=True, errors="raise"
     )
+    frame["end_timestamp"] = pd.to_datetime(
+        frame["end_timestamp"], format="mixed", utc=True, errors="raise"
+    )
     # All sites in this snapshot are in California; derive operational calendar
     # features in local time, including daylight-saving transitions.
     local = frame["timestamp"].dt.tz_convert("America/Los_Angeles")
@@ -242,7 +240,7 @@ def make_model(name: str, numeric: list[str], categorical: list[str], seed: int)
             min_samples_leaf=2,
             max_features=0.7,
             random_state=seed,
-            n_jobs=-1,
+            n_jobs=3,
         )
     elif name == "ExtraTrees":
         estimator = ExtraTreesRegressor(
@@ -250,7 +248,7 @@ def make_model(name: str, numeric: list[str], categorical: list[str], seed: int)
             min_samples_leaf=2,
             max_features=1.0,
             random_state=seed,
-            n_jobs=-1,
+            n_jobs=3,
         )
     else:
         raise KeyError(name)
@@ -266,7 +264,8 @@ def split_indices(spec: DatasetSpec, protocol: str, seed: int) -> tuple[np.ndarr
     if protocol == "chronological":
         ordered = frame.sort_values(spec.timestamp, kind="mergesort").index.to_numpy()
         cut = int(math.floor(0.8 * len(ordered)))
-        return ordered[:cut], ordered[cut:]
+        test = ordered[cut:]
+        return completed_before(frame, ordered[:cut], test, spec.timestamp), test
     if protocol in spec.group_columns:
         group_column = spec.group_columns[protocol]
         splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed)
@@ -303,7 +302,8 @@ def daily_budget_wape(
     y_true: np.ndarray,
     y_pred: np.ndarray,
 ) -> float:
-    dates = pd.to_datetime(frame.loc[test_indices, timestamp_column]).dt.date.to_numpy()
+    times = frame.loc[test_indices, timestamp_column].dt
+    dates = times.tz_convert("America/Los_Angeles").dt.date if times.tz else times.date
     budget = pd.DataFrame({"date": dates, "actual": y_true, "predicted": y_pred})
     daily = budget.groupby("date", sort=True)[["actual", "predicted"]].sum()
     return 100.0 * float(
@@ -318,12 +318,18 @@ def evaluate_once(
     model_name: str,
     seed: int,
     keep_predictions: bool = False,
+    matched_five_min: bool = False,
 ) -> tuple[dict, pd.DataFrame | None]:
     numeric, categorical = spec.feature_tiers[tier]
     train_indices, test_indices = split_indices(spec, protocol, seed)
     columns = numeric + categorical
     train = spec.frame.loc[train_indices]
     test = spec.frame.loc[test_indices]
+    if matched_five_min:
+        live_at_update = spec.frame["connection_hours"].gt(5 / 60)
+        train = train.loc[live_at_update.loc[train.index]]
+        test = test.loc[live_at_update.loc[test.index]]
+        train_indices, test_indices = train.index.to_numpy(), test.index.to_numpy()
     model = make_model(model_name, numeric, categorical, seed)
 
     start = time.perf_counter()
@@ -338,7 +344,7 @@ def evaluate_once(
     metrics.update(
         {
             "dataset": spec.name,
-            "tier": tier,
+            "tier": "arrival_on_five_min_subset" if matched_five_min and tier == "arrival_context" else tier,
             "protocol": protocol,
             "model": model_name,
             "seed": seed,
@@ -351,10 +357,6 @@ def evaluate_once(
             ),
         }
     )
-    with tempfile.TemporaryDirectory() as temp_dir:
-        model_path = Path(temp_dir) / "model.joblib"
-        joblib.dump(model, model_path, compress=3)
-        metrics["model_size_mb"] = model_path.stat().st_size / 1_000_000.0
 
     predictions = None
     if keep_predictions:
@@ -380,7 +382,8 @@ def calibration_split(
     if protocol == "chronological":
         ordered = spec.frame.loc[outer_train].sort_values(spec.timestamp, kind="mergesort").index.to_numpy()
         cut = int(math.floor(0.8 * len(ordered)))
-        return ordered[:cut], ordered[cut:]
+        calibration = ordered[cut:]
+        return completed_before(spec.frame, ordered[:cut], calibration, spec.timestamp), calibration
     if protocol in spec.group_columns:
         group_column = spec.group_columns[protocol]
         splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=seed + 991)
@@ -424,9 +427,8 @@ def conformal_evaluate(
     intervals_for_plot = None
     n_cal = len(residuals)
     for level in levels:
-        alpha = 1.0 - level
-        adjusted = min(1.0, math.ceil((n_cal + 1) * (1.0 - alpha)) / n_cal)
-        quantile = float(np.quantile(residuals, adjusted, method="higher"))
+        rank = math.ceil((n_cal + 1) * level)
+        quantile = float(np.partition(residuals, rank - 1)[rank - 1]) if rank <= n_cal else math.inf
         lower = np.clip(test_prediction - quantile, 0.0, None)
         upper = test_prediction + quantile
         coverage = float(np.mean((test_truth >= lower) & (test_truth <= upper)))
@@ -464,33 +466,6 @@ def conformal_evaluate(
     return pd.DataFrame(rows), intervals_for_plot
 
 
-def paired_bootstrap(
-    truth: np.ndarray,
-    prediction_a: np.ndarray,
-    prediction_b: np.ndarray,
-    seed: int,
-    draws: int = 5000,
-) -> dict[str, float]:
-    """MAE(A)-MAE(B); a negative value favours A."""
-    rng = np.random.default_rng(seed)
-    error_a = np.abs(truth - prediction_a)
-    error_b = np.abs(truth - prediction_b)
-    delta = error_a - error_b
-    n = len(delta)
-    estimates = np.empty(draws)
-    for i in range(draws):
-        estimates[i] = float(np.mean(delta[rng.integers(0, n, size=n)]))
-    statistic, p_value = wilcoxon(error_a, error_b, alternative="two-sided", zero_method="wilcox")
-    return {
-        "mean_mae_difference_kwh": float(np.mean(delta)),
-        "ci95_low_kwh": float(np.quantile(estimates, 0.025)),
-        "ci95_high_kwh": float(np.quantile(estimates, 0.975)),
-        "wilcoxon_statistic": float(statistic),
-        "wilcoxon_p": float(p_value),
-        "n": n,
-    }
-
-
 def summarize_repeats(results: pd.DataFrame) -> pd.DataFrame:
     metrics = [
         "mae_kwh",
@@ -499,126 +474,15 @@ def summarize_repeats(results: pd.DataFrame) -> pd.DataFrame:
         "smape_pct",
         "wape_pct",
         "daily_budget_wape_pct",
+        "n_train",
+        "n_test",
         "fit_seconds",
         "predict_ms_per_1000",
-        "model_size_mb",
     ]
     grouped = results.groupby(["dataset", "tier", "protocol", "model"], sort=True)[metrics]
     mean = grouped.mean().add_suffix("_mean")
     std = grouped.std(ddof=1).fillna(0.0).add_suffix("_std")
     return mean.join(std).reset_index()
-
-
-def setup_style() -> None:
-    plt.rcParams.update(
-        {
-            "font.family": "serif",
-            "font.size": 8,
-            "axes.titlesize": 9,
-            "axes.labelsize": 8,
-            "legend.fontsize": 7,
-            "xtick.labelsize": 7,
-            "ytick.labelsize": 7,
-            "figure.dpi": 160,
-            "savefig.dpi": 300,
-            "savefig.bbox": "tight",
-        }
-    )
-
-
-def plot_model_protocol(summary: pd.DataFrame, output: Path) -> None:
-    setup_style()
-    datasets = list(summary["dataset"].drop_duplicates())
-    fig, axes = plt.subplots(1, len(datasets), figsize=(7.2, 2.7), sharey=False)
-    if len(datasets) == 1:
-        axes = [axes]
-    colors = {"Median": "#9e9e9e", "Ridge": "#377eb8", "RandomForest": "#4daf4a", "ExtraTrees": "#e41a1c"}
-    for ax, dataset in zip(axes, datasets):
-        part = summary[summary["dataset"] == dataset]
-        protocols = list(part["protocol"].drop_duplicates())
-        models = [m for m in colors if m in set(part["model"])]
-        width = 0.18
-        x = np.arange(len(protocols))
-        for j, model in enumerate(models):
-            vals = []
-            errs = []
-            for protocol in protocols:
-                row = part[(part["protocol"] == protocol) & (part["model"] == model)].iloc[0]
-                vals.append(row["rmse_kwh_mean"])
-                errs.append(row["rmse_kwh_std"])
-            ax.bar(x + (j - (len(models) - 1) / 2) * width, vals, width, yerr=errs, capsize=2, label=model, color=colors[model])
-        ax.set_xticks(x, [p.replace("_", "\n") for p in protocols])
-        ax.set_ylabel("RMSE (kWh)")
-        ax.set_title(dataset)
-        ax.grid(axis="y", alpha=0.25)
-    axes[0].legend(ncol=2, frameon=False)
-    fig.tight_layout()
-    fig.savefig(output)
-    plt.close(fig)
-
-
-def plot_tier_ablation(summary: pd.DataFrame, output: Path) -> None:
-    setup_style()
-    datasets = list(summary["dataset"].drop_duplicates())
-    fig, axes = plt.subplots(1, len(datasets), figsize=(7.2, 2.7), sharey=False)
-    if len(datasets) == 1:
-        axes = [axes]
-    palette = ["#377eb8", "#984ea3", "#ff7f00"]
-    for ax, dataset in zip(axes, datasets):
-        part = summary[summary["dataset"] == dataset]
-        protocols = list(part["protocol"].drop_duplicates())
-        tiers = list(part["tier"].drop_duplicates())
-        width = 0.24
-        x = np.arange(len(protocols))
-        for j, tier in enumerate(tiers):
-            vals, errs = [], []
-            for protocol in protocols:
-                row = part[(part["protocol"] == protocol) & (part["tier"] == tier)].iloc[0]
-                vals.append(row["rmse_kwh_mean"])
-                errs.append(row["rmse_kwh_std"])
-            ax.bar(x + (j - (len(tiers) - 1) / 2) * width, vals, width, yerr=errs, capsize=2, label=tier.replace("_", " "), color=palette[j])
-        ax.set_xticks(x, [p.replace("_", "\n") for p in protocols])
-        ax.set_ylabel("RMSE (kWh)")
-        ax.set_title(dataset)
-        ax.grid(axis="y", alpha=0.25)
-    axes[0].legend(frameon=False, fontsize=6)
-    fig.tight_layout()
-    fig.savefig(output)
-    plt.close(fig)
-
-
-def plot_conformal(calibration: pd.DataFrame, output: Path) -> None:
-    setup_style()
-    fig, axes = plt.subplots(1, 2, figsize=(7.2, 2.7))
-    for (dataset, protocol), group in calibration.groupby(["dataset", "protocol"]):
-        label = f"{dataset}, {protocol.replace('_', ' ')}"
-        axes[0].plot(group["nominal_coverage"], group["empirical_coverage"], marker="o", label=label)
-        axes[1].plot(group["nominal_coverage"], group["mean_width_kwh"], marker="o", label=label)
-    axes[0].plot([0.45, 1.0], [0.45, 1.0], "k--", linewidth=0.8, label="ideal")
-    axes[0].set(xlabel="Nominal coverage", ylabel="Empirical coverage", xlim=(0.45, 0.97), ylim=(0.45, 1.0))
-    axes[1].set(xlabel="Nominal coverage", ylabel="Mean interval width (kWh)")
-    for ax in axes:
-        ax.grid(alpha=0.25)
-    axes[0].legend(frameon=False, fontsize=5.8)
-    fig.tight_layout()
-    fig.savefig(output)
-    plt.close(fig)
-
-
-def plot_intervals(intervals: pd.DataFrame, output: Path, n: int = 120) -> None:
-    setup_style()
-    ordered = intervals.sort_values("timestamp", kind="mergesort").head(n).reset_index(drop=True)
-    x = np.arange(len(ordered))
-    fig, ax = plt.subplots(figsize=(7.2, 2.7))
-    ax.fill_between(x, ordered["lower_kwh"], ordered["upper_kwh"], color="#9ecae1", alpha=0.55, label="90% conformal interval")
-    ax.plot(x, ordered["predicted_kwh"], color="#08519c", linewidth=1.0, label="prediction")
-    ax.scatter(x, ordered["actual_kwh"], color="#cb181d", s=7, label="observed")
-    ax.set(xlabel="Chronologically ordered test sessions", ylabel="Session energy (kWh)")
-    ax.grid(alpha=0.2)
-    ax.legend(ncol=3, frameon=False)
-    fig.tight_layout()
-    fig.savefig(output)
-    plt.close(fig)
 
 
 def latex_escape(value: object) -> str:
@@ -672,11 +536,14 @@ def write_latex_tables(model_summary: pd.DataFrame, tier_summary: pd.DataFrame, 
 def main() -> None:
     global TREE_COUNT
     parser = argparse.ArgumentParser()
-    parser.add_argument("--workplace-data", type=Path, required=True)
-    parser.add_argument("--acn-summary", type=Path, required=True)
+    parser.add_argument("--workplace-data", type=Path)
+    parser.add_argument("--acn-summary", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--quick", action="store_true", help="One repeat and 60 trees for smoke testing")
+    parser.add_argument("--point-only", action="store_true", help="Run the arrival baselines only")
     args = parser.parse_args()
+    if args.workplace_data is None and args.acn_summary is None:
+        parser.error("supply --workplace-data, --acn-summary, or both")
 
     if args.quick:
         TREE_COUNT = 60
@@ -685,12 +552,17 @@ def main() -> None:
     random.seed(SEED)
     os.environ.setdefault("PYTHONHASHSEED", str(SEED))
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    figures_dir = args.output_dir / "figures"
     tables_dir = args.output_dir / "tables"
-    figures_dir.mkdir(exist_ok=True)
     tables_dir.mkdir(exist_ok=True)
 
-    specs = [load_workplace_norms(args.workplace_data), load_acn(args.acn_summary)]
+    specs = []
+    hashes = {}
+    if args.workplace_data is not None:
+        specs.append(load_workplace_norms(args.workplace_data))
+        hashes["workplace_sha256"] = sha256(args.workplace_data)
+    if args.acn_summary is not None:
+        specs.append(load_acn(args.acn_summary))
+        hashes["acn_summary_sha256"] = sha256(args.acn_summary)
     models = ["Median", "Ridge", "RandomForest", "ExtraTrees"]
     protocol_config = {
         "Workplace-Norms": ["random_session", "chronological", "unseen_user", "unseen_station"],
@@ -713,7 +585,7 @@ def main() -> None:
                         protocol,
                         model_name,
                         seed,
-                        keep_predictions=(protocol == "chronological" and model_name in {"Ridge", "RandomForest", "ExtraTrees"}),
+                        keep_predictions=(protocol == "chronological"),
                     )
                     records.append(metrics)
                     if predictions is not None:
@@ -726,6 +598,8 @@ def main() -> None:
     model_summary.to_csv(args.output_dir / "model_protocol_summary.csv", index=False)
     predictions = pd.concat(prediction_frames, ignore_index=True)
     predictions.to_csv(args.output_dir / "chronological_predictions.csv", index=False)
+    if args.point_only:
+        return
 
     tier_records: list[dict] = []
     tier_protocols = {
@@ -733,12 +607,17 @@ def main() -> None:
         "ACN-Static": ["random_session", "chronological", "unseen_station"],
     }
     for spec in specs:
-        for tier in spec.feature_tiers:
+        tier_specs = [(tier, tier == "early_5min") for tier in spec.feature_tiers]
+        if "early_5min" in spec.feature_tiers:
+            tier_specs.append(("arrival_context", True))
+        for tier, matched_five_min in tier_specs:
             for protocol in tier_protocols[spec.name]:
                 repeats = 1 if protocol == "chronological" else repeat_config[spec.name]
                 for repeat in range(repeats):
                     seed = SEED + repeat
-                    metrics, _ = evaluate_once(spec, tier, protocol, "ExtraTrees", seed)
+                    metrics, _ = evaluate_once(
+                        spec, tier, protocol, "ExtraTrees", seed, matched_five_min=matched_five_min
+                    )
                     tier_records.append(metrics)
                     print(spec.name, tier, protocol, "ExtraTrees", seed, f"RMSE={metrics['rmse_kwh']:.3f}", flush=True)
     tier_results = pd.DataFrame(tier_records)
@@ -761,37 +640,12 @@ def main() -> None:
     calibration.to_csv(args.output_dir / "conformal_calibration.csv", index=False)
     intervals.to_csv(args.output_dir / "conformal_intervals_90.csv", index=False)
 
-    # Paired tests use the identical chronological test sessions.
-    significance = []
-    for spec in specs:
-        part = predictions[(predictions["dataset"] == spec.name) & (predictions["protocol"] == "chronological")]
-        wide = part.pivot(index="row_index", columns="model", values=["actual_kwh", "predicted_kwh"])
-        truth = wide["actual_kwh"].iloc[:, 0].to_numpy()
-        extra = wide["predicted_kwh"]["ExtraTrees"].to_numpy()
-        for comparator in ("Ridge", "RandomForest"):
-            other = wide["predicted_kwh"][comparator].to_numpy()
-            row = paired_bootstrap(truth, extra, other, SEED)
-            row.update({"dataset": spec.name, "model_a": "ExtraTrees", "model_b": comparator, "protocol": "chronological"})
-            significance.append(row)
-    pd.DataFrame(significance).to_csv(args.output_dir / "paired_significance.csv", index=False)
-
-    plot_model_protocol(model_summary, figures_dir / "model_protocol_rmse.pdf")
-    plot_tier_ablation(tier_summary, figures_dir / "decision_time_rmse.pdf")
-    plot_conformal(calibration, figures_dir / "conformal_calibration.pdf")
-    plot_intervals(
-        intervals[intervals["dataset"] == "Workplace-Norms"],
-        figures_dir / "workplace_chronological_intervals.pdf",
-    )
+    # Publication plots use the separate make_revision_figures.py script.
     write_latex_tables(model_summary, tier_summary, calibration, tables_dir)
 
     manifest = {
         "seed": SEED,
-        "inputs": {
-            "workplace_data": str(args.workplace_data),
-            "workplace_sha256": sha256(args.workplace_data),
-            "acn_summary": str(args.acn_summary),
-            "acn_summary_sha256": sha256(args.acn_summary),
-        },
+        "inputs": hashes,
         "usable_sessions": {spec.name: len(spec.frame) for spec in specs},
         "software": {
             "python": sys.version,
