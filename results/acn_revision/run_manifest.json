@@ -1,5 +1,5 @@
 {
-  "acn_summary_sha256": "d6c779956336a3f26ef216c22d031371c570aa31ac4a117f5859fe77fb6b82dd",
+  "acn_summary_sha256": "32e3cbbc3cc6b5ca0207047c41e28f412c3455b14ef7e1862043f6cb7e07ebcc",
   "seed": 20260819,
   "arrival_baselines": "Recomputed for random, fixed-future and held-out-station tests",
   "matched_and_interval_tests": "Fixed-future matched five-minute comparison, future and held-out-station intervals"

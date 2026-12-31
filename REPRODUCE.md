@@ -1,64 +1,42 @@
 # Reproduction instructions
 
-The audited full runs used Python 3.12.13 on Linux with the versions pinned in
-`requirements.txt`. From the package root:
+Use Python 3.12 with the versions pinned in `requirements.txt`.
+From the repository root on Linux:
 
 ```bash
-python -m venv .venv
+python3.12 -m venv .venv
 . .venv/bin/activate
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-Acquire both inputs as documented in `data/README.md`. Then execute the three
-analyses in order.
+In Windows PowerShell:
 
-## 1. Two-dataset decision-time and uncertainty audit
-
-```bash
-python code/run_analysis.py \
-  --workplace-data data/station_data_dataverse.csv \
-  --acn-summary data/acn_sessions.csv \
-  --output-dir results
+```powershell
+py -3.12 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-The full run uses base seed 20260819, five Workplace-Norms repeats, three ACN
-repeats, and 180 trees per ensemble. It writes per-protocol and decision-time
-metrics, paired tests, daily budget errors, split-conformal intervals, figures,
-and `results/run_manifest.json`.
+For each workflow command in PowerShell, use
+`& .\.venv\Scripts\python.exe` in place of `python`.
 
-## 2. Bipartite graph audit
+Acquire both inputs as documented in [data/README.md](data/README.md). Run
+the [revision commands](README.md#reproduce-the-numerical-results) in order.
+They save the rerun in a separate directory beside the checkout.
 
-```bash
-python code/run_graph_analysis.py \
-  --workplace-data data/station_data_dataverse.csv \
-  --output-dir results_graph
-```
+- The conventional-model commands fit the Workplace-Norms and ACN baselines
+  and run the matched ACN forecast and interval comparisons.
+- The graph run uses five seeds and 300-tree tabular comparators. It writes the
+  predictions and protocol results needed for the paired, sensitivity, and
+  additional graph comparisons.
+- The rolling-origin audit uses six expanding training windows with three seeds
+  per model.
 
-The full run uses seeds 20260820–20260824 and 300-tree tabular comparators. It
-writes all per-session predictions; random, chronological, unseen-user, and
-unseen-station metrics; selected epochs; graph split diagnostics; cold-start,
-relationship-familiarity, and target-stratum summaries; cluster-bootstrap/Holm
-tests; figures; and `results_graph/graph_run_manifest.json`. Test links and test
-targets are never included in graph construction or history features.
+For a quick integrity test, append `--quick` to the graph or conventional-model
+command and choose a separate output directory. Use the full commands to compare
+with the reported estimates.
 
-## 3. Rolling-origin audit
-
-```bash
-python code/run_rolling_backtest.py \
-  --workplace-data data/station_data_dataverse.csv \
-  --output-dir results_rolling
-```
-
-This evaluates six expanding training windows (40%–90%) against the immediately
-following nonoverlapping 10% block with three seeds per model. Outputs include
-fold metrics, diagnostics, the rolling figure, and a software/input manifest.
-
-For a one-repeat integrity test, append `--quick` to the graph or conventional
-script and write to a separate output directory. Quick outputs are not used in
-the paper.
-
-Each run manifest records the input SHA-256 digest, sample counts, fixed seeds,
-operating-system information, and relevant package versions. Every numerical
-table in the manuscript can be traced to a packaged CSV rather than a manually
-edited spreadsheet.
+Use the reference summaries and figures in the repository when citing the
+revision. For a replication, keep the generated outputs and their run manifests
+together. Compare the generated `audit_results.tex` with the copy in the journal
+reproducibility archive. The README gives the input for the separate historical
+EnergySAGE audit.
